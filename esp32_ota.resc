@@ -1,0 +1,15 @@
+using sysbus
+
+# 1. Create the virtual machine and load the ESP32 hardware profile
+mach create "esp32_node"
+machine LoadPlatformDescription @platforms/cpus/esp32.repl
+
+# 2. Open a terminal window to view the ESP32 UART serial logs
+showAnalyzer uart0
+
+# 3. Load the compiled executable (ELF) from your build folder
+# Ensure you have run 'idf.py build' first so this file exists
+sysbus LoadELF @build/OTA.elf
+
+# 4. Start the CPU execution
+start
