@@ -32,5 +32,7 @@
     "--background-index",
     "--query-driver=**",
     "--compile-commands-dir=d:\\Firmware Projects\\OTA udates\\build"
-  ]
+  ],
+  "gitlens.codeLens.enabled": false,
+  "gitlens.currentLine.enabled": false
 }

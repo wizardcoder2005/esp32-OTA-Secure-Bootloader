@@ -1,0 +1,85 @@
+menu "OTA Identification & Fleet Config"
+
+    config OTA_WIFI_SSID
+        string "Wi-Fi SSID"
+        default "myssid"
+        help
+            SSID (network name) of the Wi-Fi access point for the ESP32 to connect to.
+
+    config OTA_WIFI_PASSWORD
+        string "Wi-Fi Password"
+        default "mypassword"
+        help
+            WPA/WPA2/WPA3 password for the Wi-Fi access point.
+
+    config OTA_WIFI_MAX_RETRY
+        int "Maximum Wi-Fi connection retries per cycle"
+        default 5
+        range 1 50
+        help
+            Number of immediate reconnect attempts before backing off and retrying.
+
+    config OTA_DEVICE_GROUP
+        string "Device Group / Role Tag"
+        default "default"
+        help
+            Logical group name used for group MQTT targeting (ota/group/<group>/cmd)
+            and HTTPS X-Device-Group identification headers.
+
+    config OTA_MQTT_BROKER_URI
+        string "MQTT Broker URI"
+        default "mqtt://192.168.1.50:1883"
+        help
+            URI of the MQTT broker (e.g. mqtt://192.168.1.50:1883 or mqtts://broker.example.com:8883).
+
+    config OTA_MQTT_USERNAME
+        string "MQTT Username (optional)"
+        default ""
+        help
+            Optional username for MQTT broker authentication. Leave empty if anonymous.
+
+    config OTA_MQTT_PASSWORD
+        string "MQTT Password (optional)"
+        default ""
+        help
+            Optional password for MQTT broker authentication. Leave empty if anonymous.
+
+    config OTA_HTTPS_SKIP_CERT_COMMON_NAME_CHECK
+        bool "Skip HTTPS server CN/SAN check (dev/LAN only)"
+        default n
+        help
+            Enable only for local LAN testing when the HTTPS certificate CN does not
+            match the server IP address. Keep disabled in production.
+
+    config OTA_EMERGENCY_GPIO
+        int "Emergency Breakdown Interrupt GPIO (-1 to disable)"
+        default 0
+        range -1 39
+        help
+            Active-low GPIO pin wired to the emergency breakdown / E-STOP trigger.
+            Defaults to GPIO 0 (standard ESP32 BOOT button). Set to -1 to disable.
+
+    config OTA_EMERGENCY_DEBOUNCE_MS
+        int "Emergency GPIO debounce / hold time (ms)"
+        default 100
+        range 10 10000
+        help
+            Minimum time the emergency GPIO must remain asserted low before
+            executing breakdown recovery (filters electrical noise/bounce).
+
+    config OTA_EMERGENCY_OUTPUT_GPIO
+        int "Emergency Safe-State Output GPIO (-1 to disable)"
+        default -1
+        range -1 33
+        help
+            Optional output GPIO driven HIGH when an emergency breakdown is latched
+            (e.g., fault LED, buzzer, or hardware relay cutoff).
+
+    config OTA_EMERGENCY_REVERT_TO_FACTORY
+        bool "Revert to factory partition on emergency breakdown"
+        default y
+        help
+            If running from an OTA slot (ota_0/ota_1), switch otadata back to the
+            golden factory partition and reboot on emergency breakdown.
+
+endmenu
