@@ -27,22 +27,20 @@ To protect deployed hardware against bad updates or field faults, the firmware p
 
 ## 🏗️ System Architecture
 
-The pipeline separates fleet orchestration on the host from real-time networking, flash streaming, and hardware safety tasks on the ESP32:
-
 ```mermaid
 graph TD
     subgraph Host["Host & Fleet Control"]
         CLI["ota_trigger.py (MQTT CLI)"] -->|"QoS 1 JSON Command"| BROKER["MQTT Broker (1883 / 8883)"]
-        SRV["host_server.py (HTTP/HTTPS :8070)"] -->|"Stream .bin + Allowlist Check"| OTA
+        SRV["host_server.py (HTTP/HTTPS :8070)"] -->|"Stream .bin + Allowlist"| OTA
     end
 
     subgraph ESP32["ESP32 Firmware Node (FreeRTOS)"]
-        BROKER <-->|"Cmd Sub & Status/LWT Pub"| MQTT["mqtt_ota.c (MQTT Client)"]
-        ID["device_identity.c (eFuse MAC + App Desc)"] --> MQTT
-        ID --> OTA["ota_manager.c (esp_https_ota Task)"]
+        BROKER <-->|"Cmd / Status / LWT"| MQTT["mqtt_ota.c"]
+        ID["device_identity.c"] --> MQTT
+        ID --> OTA["ota_manager.c"]
         MQTT -->|"Start Update"| OTA
-        ISR["emergency_isr.c (GPIO ISR + Priority-10 Task)"] -->|"Abort & Lock OTA"| OTA
-        MAIN["main.c (app_main + NVS 3-Boot Verify + net_mon)"] --> MQTT
+        ISR["emergency_isr.c (GPIO ISR)"] -->|"Abort & Lock"| OTA
+        MAIN["main.c (Boot / 3-Boot Verify / net_mon)"] --> MQTT
         MAIN --> ISR
     end
 
@@ -57,36 +55,12 @@ graph TD
     ISR -->|"Revert Boot Slot"| FACTORY
 ```
 
-### 1. Boot, Network Monitor & Self-Check (`main/main.c`)
-Drives system startup, Wi-Fi STA connectivity, and post-OTA verification.
-- **NVS Recovery**: Initializes `nvs_flash` and automatically erases/re-initializes on `ESP_ERR_NVS_NO_FREE_PAGES` or `ESP_ERR_NVS_NEW_VERSION_FOUND`.
-- **3-Boot Verification**: On `ESP_OTA_IMG_PENDING_VERIFY`, confirms the firmware (`esp_ota_mark_app_valid_cancel_rollback()`) once Wi-Fi and MQTT connect without an emergency latch. Otherwise increments `ota_verify/boot_cnt` in NVS and rolls back after `OTA_VERIFY_MAX_BOOTS` (`3`).
-- **Background Recovery**: `network_monitor_task` polls every 10 seconds to reconnect dropped Wi-Fi, start MQTT if needed, and complete pending verification.
-
-### 2. Device Identity Subsystem (`main/device_identity.c`, `main/device_identity.h`)
-Provides consistent hardware and firmware identity across MQTT and HTTP/HTTPS.
-- **MAC-Derived ID**: Reads `ESP_MAC_WIFI_STA` from eFuse to format a 12-char uppercase hex `device_id` (e.g., `246F28ABCDEF`) and colon-separated MAC string.
-- **Image & Slot Metadata**: Exposes `CONFIG_OTA_DEVICE_GROUP`, `project_name`, running firmware `version` from `esp_app_desc_t`, and the active partition label (`factory`, `ota_0`, or `ota_1`).
-
-### 3. Targeted MQTT Command & Telemetry (`main/mqtt_ota.c`, `main/mqtt_ota.h`)
-Maintains the control plane with the broker using `espressif/mqtt`.
-- **Topics & LWT**: Connects as `esp32-<device_id>`, registers a retained QoS 1 Last Will (`{"device_id":"...","state":"offline"}`) on `ota/device/<id>/status`, and subscribes to `ota/device/<id>/cmd` and `ota/group/<group>/cmd`.
-- **Replay Protection & Parsing**: Ignores retained MQTT commands (`event->retain`), rejects fragmented/oversized payloads (`>= 768` bytes), and parses `target`, `url`, `version`, and `force` fields with a lightweight custom JSON parser.
-
-### 4. OTA Download & Flash Engine (`main/ota_manager.c`, `main/ota_manager.h`)
-Executes asynchronous firmware downloads and pre-flash validation in `advanced_ota_task` (10 KB stack, priority 5).
-- **Identity Headers**: Injects `X-Device-Id`, `X-Device-MAC`, `X-Device-Group`, `X-Current-Version`, and `X-Running-Partition` via `ota_http_client_init_cb`.
-- **Pre-Flash Guards**: Inspects the incoming `esp_app_desc_t` before flashing—rejecting `project_name` mismatches (must be `"OTA"`), rejecting `expected_version` mismatches (unless `force` is true), and skipping identical versions with status `up_to_date`.
-- **Interruptible Streaming**: Checks `is_abort_requested()` on every `esp_https_ota_perform()` chunk, logs progress every 64 KB, commits `otadata` via `esp_https_ota_finish()`, publishes `rebooting`, and calls `esp_restart()`.
-
-### 5. Emergency Breakdown ISR (`main/emergency_isr.c`, `main/emergency_isr.h`)
-Provides deterministic hardware fault recovery independent of network tasks.
-- **IRAM ISR + Debounce**: A falling-edge interrupt wakes `emergency_task` (priority 10) via `vTaskNotifyGiveFromISR()`. The task waits `CONFIG_OTA_EMERGENCY_DEBOUNCE_MS` (default `100 ms`) and verifies the pin remains low.
-- **Safe State & Revert**: Atomically latches `s_emergency_triggered`, drives an optional output pin HIGH, calls `ota_manager_request_abort(true)` + `ota_manager_wait_idle(3000)`, publishes `emergency_breakdown`, and—when `CONFIG_OTA_EMERGENCY_REVERT_TO_FACTORY` is enabled—switches the boot partition back to `factory` and reboots.
-
-### 6. Host Artifact Server & Fleet CLI (`server/`)
-- **`server/host_server.py`**: Multi-threaded Python HTTP/HTTPS server (default port `8070`, directory `build/`) that logs `X-Device-*` headers and validates `X-Device-Id` against an optional `--allow-file` JSON list.
-- **`server/ota_trigger.py`**: `paho-mqtt` CLI supporting `monitor` (`ota/device/+/status`) and `trigger` (single `--device` or `--group`, optional `--target`, `--version`, `--force`, `--wait-status`, TLS, and auth).
+1. **Boot & Self-Check (`main/main.c`)**: Initializes NVS (erasing on corrupt/version mismatch), connects Wi-Fi STA, confirms `ESP_OTA_IMG_PENDING_VERIFY` once Wi-Fi + MQTT connect cleanly (or rolls back after `OTA_VERIFY_MAX_BOOTS = 3` via NVS `ota_verify/boot_cnt`), and polls connectivity every 10s in `network_monitor_task`.
+2. **Device Identity (`main/device_identity.c/h`)**: Reads eFuse `ESP_MAC_WIFI_STA` for the 12-char hex `device_id` and MAC, plus `CONFIG_OTA_DEVICE_GROUP`, `esp_app_desc_t` version/project (`"OTA"`), and running partition label.
+3. **MQTT Control Plane (`main/mqtt_ota.c/h`)**: Connects as `esp32-<device_id>` with retained QoS 1 LWT (`offline`), ignores retained commands, parses `target`/`url`/`version`/`force`, and publishes OTA state updates.
+4. **OTA Download & Flash (`main/ota_manager.c/h`)**: Runs `advanced_ota_task` (10 KB stack, priority 5), attaches `X-Device-*` headers, verifies `project_name` and version before flashing, streams chunks into the passive slot (`ota_0`/`ota_1`), commits `otadata`, and reboots.
+5. **Emergency ISR (`main/emergency_isr.c/h`)**: Falling-edge IRAM ISR wakes `emergency_task` (priority 10), debounces (`100 ms`), drives optional fault output HIGH, aborts/locks OTA, and reverts `otadata` to `factory`.
+6. **Host Tools (`server/host_server.py`, `server/ota_trigger.py`)**: Multi-threaded HTTP/HTTPS binary server with JSON `--allow-file` filtering, paired with a `paho-mqtt` `monitor`/`trigger` CLI.
 
 ---
 
