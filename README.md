@@ -17,10 +17,15 @@ To protect deployed hardware against bad updates or field faults, the firmware p
 ## 🌟 Core Features
 
 - 🔁 **Dual-Bank A/B OTA + Golden Factory Fallback**: Streams incoming images into the passive `ota_0` or `ota_1` slot while running from the active partition, keeping `factory` untouched as an emergency recovery baseline.
+
 - 🎯 **Targeted Fleet Control via MQTT**: Supports per-device commands (`ota/device/<id>/cmd`), group rollouts (`ota/group/<group>/cmd`), optional `target` filtering, retained-command replay protection, live status telemetry, and retained Last Will (`offline`) detection.
+
 - 🪪 **Hardware-Derived Identity & Allowlisting**: Reads the eFuse STA MAC to build a 12-character hex `device_id`, attaches `X-Device-*` headers to every OTA HTTP/HTTPS fetch, and enforces optional JSON device allowlists (`403 Forbidden` for unauthorized nodes) on the host server.
+
 - 🛡️ **3-Boot Self-Check & Automatic Rollback**: Newly flashed firmware boots in `ESP_OTA_IMG_PENDING_VERIFY` and confirms validity only once Wi-Fi and MQTT connect cleanly; 3 failed boots or an emergency trigger automatically roll back to the previous working slot.
+
 - 🚨 **Hardware Emergency Breakdown ISR**: A debounced falling-edge GPIO interrupt (`GPIO 0` by default) immediately aborts any in-flight OTA download, locks future updates, drives an optional fault output pin, and reverts `otadata` to `factory`.
+
 - 🖥️ **Emulator & Local Dev Ready**: Includes a multi-threaded Python HTTP/HTTPS firmware server, an MQTT monitor/trigger CLI, and a Renode script (`esp32_ota.resc`) for hardware-free testing.
 
 ---
