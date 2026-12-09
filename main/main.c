@@ -1,3 +1,4 @@
+#include <stdint.h>
 #include <string.h>
 
 #include "freertos/FreeRTOS.h"
@@ -9,19 +10,67 @@
 #include "esp_ota_ops.h"
 #include "esp_system.h"
 #include "esp_wifi.h"
+#include "nvs.h"
 #include "nvs_flash.h"
 
 #include "device_identity.h"
 #include "emergency_isr.h"
 #include "mqtt_ota.h"
 
-#define WIFI_CONNECTED_BIT BIT0
-#define WIFI_FAIL_BIT      BIT1
+#define WIFI_CONNECTED_BIT    BIT0
+#define WIFI_FAIL_BIT         BIT1
+#define OTA_VERIFY_MAX_BOOTS  3
+#define NVS_OTA_NAMESPACE     "ota_verify"
+#define NVS_BOOT_CNT_KEY      "boot_cnt"
 
 static const char *TAG = "MAIN";
 
 static EventGroupHandle_t s_wifi_event_group = NULL;
-static int s_retry_num = 0;
+static volatile int s_retry_num = 0;
+static volatile bool s_pending_verify = false;
+
+static void reset_pending_boot_count(void)
+{
+    nvs_handle_t handle;
+    if (nvs_open(NVS_OTA_NAMESPACE, NVS_READWRITE, &handle) == ESP_OK) {
+        nvs_set_u8(handle, NVS_BOOT_CNT_KEY, 0);
+        nvs_commit(handle);
+        nvs_close(handle);
+    }
+}
+
+static uint8_t increment_pending_boot_count(void)
+{
+    uint8_t count = 0;
+    nvs_handle_t handle;
+    if (nvs_open(NVS_OTA_NAMESPACE, NVS_READWRITE, &handle) == ESP_OK) {
+        (void)nvs_get_u8(handle, NVS_BOOT_CNT_KEY, &count);
+        if (count < UINT8_MAX) {
+            count++;
+        }
+        nvs_set_u8(handle, NVS_BOOT_CNT_KEY, count);
+        nvs_commit(handle);
+        nvs_close(handle);
+    }
+    return count;
+}
+
+static void confirm_ota_valid(void)
+{
+    const esp_partition_t *running = esp_ota_get_running_partition();
+    if (running == NULL) {
+        return;
+    }
+
+    ESP_LOGI(TAG, "Self-check passed on '%s'; confirming valid OTA image", running->label);
+    reset_pending_boot_count();
+    esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
+    if (err == ESP_OK) {
+        s_pending_verify = false;
+    } else {
+        ESP_LOGE(TAG, "Failed to confirm valid OTA image: %s", esp_err_to_name(err));
+    }
+}
 
 static void wifi_event_handler(void *arg, esp_event_base_t event_base,
                                int32_t event_id, void *event_data)
@@ -73,7 +122,7 @@ static esp_err_t wifi_init_sta(void)
     strncpy((char *)wifi_config.sta.ssid, CONFIG_OTA_WIFI_SSID, sizeof(wifi_config.sta.ssid) - 1);
     strncpy((char *)wifi_config.sta.password, CONFIG_OTA_WIFI_PASSWORD, sizeof(wifi_config.sta.password) - 1);
     wifi_config.sta.threshold.authmode =
-        (strlen(CONFIG_OTA_WIFI_PASSWORD) > 0) ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
+        (strlen(CONFIG_OTA_WIFI_PASSWORD) > 0) ? WIFI_AUTH_WPA_WPA2_PSK : WIFI_AUTH_OPEN;
 
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
@@ -90,11 +139,12 @@ static esp_err_t wifi_init_sta(void)
         return ESP_OK;
     }
 
-    ESP_LOGE(TAG, "Failed to connect to Wi-Fi SSID '%s'", CONFIG_OTA_WIFI_SSID);
+    ESP_LOGW(TAG, "Initial Wi-Fi connection timed out for SSID '%s'; continuing in background",
+             CONFIG_OTA_WIFI_SSID);
     return ESP_FAIL;
 }
 
-static void wifi_reconnect_monitor_task(void *pvParameter)
+static void network_monitor_task(void *pvParameter)
 {
     (void)pvParameter;
     while (1) {
@@ -105,27 +155,57 @@ static void wifi_reconnect_monitor_task(void *pvParameter)
             s_retry_num = 0;
             xEventGroupClearBits(s_wifi_event_group, WIFI_FAIL_BIT);
             esp_wifi_connect();
+            continue;
+        }
+
+        if (!mqtt_ota_is_started()) {
+            ESP_LOGI(TAG, "Wi-Fi recovered; starting MQTT OTA client...");
+            if (mqtt_ota_start() == ESP_OK) {
+                mqtt_ota_wait_connected(15000);
+            }
+        }
+
+        if (s_pending_verify && mqtt_ota_is_connected() && !emergency_isr_is_triggered()) {
+            confirm_ota_valid();
         }
     }
 }
 
-static void verify_pending_ota_image(bool network_and_mqtt_ok)
+static void evaluate_pending_ota_image(bool wifi_ok, bool mqtt_ok)
 {
     const esp_partition_t *running = esp_ota_get_running_partition();
     esp_ota_img_states_t ota_state = ESP_OTA_IMG_UNDEFINED;
 
-    if (esp_ota_get_state_partition(running, &ota_state) != ESP_OK) {
+    if (running == NULL || esp_ota_get_state_partition(running, &ota_state) != ESP_OK) {
         return;
     }
 
-    if (ota_state == ESP_OTA_IMG_PENDING_VERIFY) {
-        if (network_and_mqtt_ok) {
-            ESP_LOGI(TAG, "Self-check passed on '%s'; confirming valid OTA image", running->label);
-            ESP_ERROR_CHECK(esp_ota_mark_app_valid_cancel_rollback());
-        } else {
-            ESP_LOGE(TAG, "Self-check failed on '%s'; rolling back to previous slot!", running->label);
-            esp_ota_mark_app_invalid_rollback_and_reboot();
-        }
+    if (ota_state != ESP_OTA_IMG_PENDING_VERIFY) {
+        return;
+    }
+
+    s_pending_verify = true;
+
+    if (emergency_isr_is_triggered()) {
+        ESP_LOGE(TAG, "Emergency triggered during verification on '%s'; rolling back!",
+                 running->label);
+        esp_ota_mark_app_invalid_rollback_and_reboot();
+        return;
+    }
+
+    if (wifi_ok && mqtt_ok) {
+        confirm_ota_valid();
+        return;
+    }
+
+    uint8_t boot_attempts = increment_pending_boot_count();
+    if (boot_attempts >= OTA_VERIFY_MAX_BOOTS) {
+        ESP_LOGE(TAG, "Self-check failed on '%s' after %u boot attempts; rolling back!",
+                 running->label, boot_attempts);
+        esp_ota_mark_app_invalid_rollback_and_reboot();
+    } else {
+        ESP_LOGW(TAG, "Pending OTA image '%s' awaiting network/MQTT (attempt %u/%u)",
+                 running->label, boot_attempts, OTA_VERIFY_MAX_BOOTS);
     }
 }
 
@@ -145,15 +225,16 @@ void app_main(void)
     bool wifi_ok = (wifi_init_sta() == ESP_OK);
     bool mqtt_ok = false;
 
-    if (wifi_ok) {
-        if (mqtt_ota_start() == ESP_OK) {
-            mqtt_ok = mqtt_ota_wait_connected(20000);
-        }
+    if (wifi_ok && mqtt_ota_start() == ESP_OK) {
+        mqtt_ok = mqtt_ota_wait_connected(20000);
     }
 
-    verify_pending_ota_image(wifi_ok && mqtt_ok && !emergency_isr_is_triggered());
+    evaluate_pending_ota_image(wifi_ok, mqtt_ok);
 
-    xTaskCreate(wifi_reconnect_monitor_task, "wifi_mon", 3072, NULL, 3, NULL);
+    BaseType_t mon_ok = xTaskCreate(network_monitor_task, "net_mon", 4096, NULL, 3, NULL);
+    if (mon_ok != pdPASS) {
+        ESP_LOGE(TAG, "Failed to create network_monitor_task");
+    }
 
     ESP_LOGI(TAG, "System ready. Listening for targeted MQTT/HTTPS OTA commands.");
 }

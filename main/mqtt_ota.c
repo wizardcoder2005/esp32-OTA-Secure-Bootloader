@@ -26,33 +26,119 @@ static char s_cmd_group_topic[MQTT_TOPIC_MAX_LEN];
 static char s_status_topic[MQTT_TOPIC_MAX_LEN];
 static char s_lwt_payload[128];
 
-/* Extracts a JSON string value for "key": "value" into out_buf. */
+static const char *skip_ws(const char *p)
+{
+    while (*p != '\0' && isspace((unsigned char)*p)) {
+        p++;
+    }
+    return p;
+}
+
+static const char *skip_json_string(const char *p)
+{
+    if (*p != '"') {
+        return p;
+    }
+    p++;
+    while (*p != '\0') {
+        if (*p == '\\' && *(p + 1) != '\0') {
+            p += 2;
+            continue;
+        }
+        if (*p == '"') {
+            return p + 1;
+        }
+        p++;
+    }
+    return p;
+}
+
+/* Finds a top-level (depth == 1) JSON object key and returns a pointer to its value. */
+static const char *json_find_top_level_value(const char *json, const char *key)
+{
+    if (json == NULL || key == NULL) {
+        return NULL;
+    }
+
+    size_t key_len = strlen(key);
+    const char *p = skip_ws(json);
+    if (*p != '{') {
+        return NULL;
+    }
+
+    int depth = 0;
+    bool expecting_key = false;
+
+    while (*p != '\0') {
+        p = skip_ws(p);
+        if (*p == '\0') {
+            break;
+        }
+
+        if (*p == '{' || *p == '[') {
+            if (*p == '{' && depth == 0) {
+                expecting_key = true;
+            }
+            depth++;
+            p++;
+            continue;
+        }
+        if (*p == '}' || *p == ']') {
+            depth--;
+            expecting_key = false;
+            if (depth <= 0) {
+                break;
+            }
+            p++;
+            continue;
+        }
+        if (*p == ',') {
+            if (depth == 1) {
+                expecting_key = true;
+            }
+            p++;
+            continue;
+        }
+        if (*p == '"') {
+            if (depth == 1 && expecting_key) {
+                const char *kstart = p + 1;
+                const char *kend = skip_json_string(p);
+                if (kend > kstart && *(kend - 1) == '"') {
+                    size_t tok_len = (size_t)(kend - 1 - kstart);
+                    const char *after_key = skip_ws(kend);
+                    if (*after_key == ':') {
+                        const char *val = skip_ws(after_key + 1);
+                        if (tok_len == key_len && strncmp(kstart, key, key_len) == 0) {
+                            return val;
+                        }
+                        expecting_key = false;
+                        p = after_key + 1;
+                        continue;
+                    }
+                }
+                p = kend;
+                continue;
+            }
+            p = skip_json_string(p);
+            expecting_key = false;
+            continue;
+        }
+
+        expecting_key = false;
+        p++;
+    }
+
+    return NULL;
+}
+
 static bool json_extract_string(const char *json, const char *key, char *out_buf, size_t out_len)
 {
-    if (json == NULL || key == NULL || out_buf == NULL || out_len == 0) {
+    if (out_buf == NULL || out_len == 0) {
         return false;
     }
 
-    char pattern[48];
-    snprintf(pattern, sizeof(pattern), "\"%s\"", key);
-
-    const char *pos = strstr(json, pattern);
-    if (pos == NULL) {
-        return false;
-    }
-
-    pos += strlen(pattern);
-    while (*pos != '\0' && isspace((unsigned char)*pos)) {
-        pos++;
-    }
-    if (*pos != ':') {
-        return false;
-    }
-    pos++;
-    while (*pos != '\0' && isspace((unsigned char)*pos)) {
-        pos++;
-    }
-    if (*pos != '"') {
+    const char *pos = json_find_top_level_value(json, key);
+    if (pos == NULL || *pos != '"') {
         return false;
     }
     pos++;
@@ -72,40 +158,46 @@ static bool json_extract_string(const char *json, const char *key, char *out_buf
     return true;
 }
 
-/* Extracts a JSON boolean value for "key": true/false. */
 static bool json_extract_bool(const char *json, const char *key, bool default_val)
 {
-    if (json == NULL || key == NULL) {
-        return default_val;
-    }
-
-    char pattern[48];
-    snprintf(pattern, sizeof(pattern), "\"%s\"", key);
-
-    const char *pos = strstr(json, pattern);
+    const char *pos = json_find_top_level_value(json, key);
     if (pos == NULL) {
         return default_val;
     }
 
-    pos += strlen(pattern);
-    while (*pos != '\0' && isspace((unsigned char)*pos)) {
-        pos++;
-    }
-    if (*pos != ':') {
-        return default_val;
-    }
-    pos++;
-    while (*pos != '\0' && isspace((unsigned char)*pos)) {
-        pos++;
-    }
-
-    if (strncmp(pos, "true", 4) == 0) {
+    if (strncmp(pos, "true", 4) == 0 &&
+        (pos[4] == '\0' || pos[4] == ',' || pos[4] == '}' || isspace((unsigned char)pos[4]))) {
         return true;
     }
-    if (strncmp(pos, "false", 5) == 0) {
+    if (strncmp(pos, "false", 5) == 0 &&
+        (pos[5] == '\0' || pos[5] == ',' || pos[5] == '}' || isspace((unsigned char)pos[5]))) {
         return false;
     }
     return default_val;
+}
+
+static void sanitize_json_field(const char *src, char *dst, size_t dst_len)
+{
+    if (dst == NULL || dst_len == 0) {
+        return;
+    }
+    if (src == NULL) {
+        dst[0] = '\0';
+        return;
+    }
+
+    size_t i = 0;
+    while (*src != '\0' && i + 1 < dst_len) {
+        unsigned char c = (unsigned char)*src++;
+        if (c == '"' || c == '\\') {
+            dst[i++] = '\'';
+        } else if (c < 0x20) {
+            dst[i++] = ' ';
+        } else {
+            dst[i++] = (char)c;
+        }
+    }
+    dst[i] = '\0';
 }
 
 void mqtt_ota_publish_status(const char *state, const char *detail)
@@ -117,7 +209,12 @@ void mqtt_ota_publish_status(const char *state, const char *detail)
         return;
     }
 
-    char payload[320];
+    char safe_state[48];
+    char safe_detail[128];
+    sanitize_json_field(state != NULL ? state : "unknown", safe_state, sizeof(safe_state));
+    sanitize_json_field(detail != NULL ? detail : "", safe_detail, sizeof(safe_detail));
+
+    char payload[384];
     snprintf(payload, sizeof(payload),
              "{\"device_id\":\"%s\",\"mac\":\"%s\",\"group\":\"%s\","
              "\"version\":\"%s\",\"partition\":\"%s\","
@@ -127,10 +224,13 @@ void mqtt_ota_publish_status(const char *state, const char *detail)
              device_identity_get_group(),
              device_identity_get_app_version(),
              device_identity_get_partition_label(),
-             state != NULL ? state : "unknown",
-             detail != NULL ? detail : "");
+             safe_state,
+             safe_detail);
 
-    esp_mqtt_client_publish(s_client, s_status_topic, payload, 0, 1, 1);
+    int msg_id = esp_mqtt_client_publish(s_client, s_status_topic, payload, 0, 1, 1);
+    if (msg_id < 0) {
+        ESP_LOGW(TAG, "Failed to publish status update");
+    }
 }
 
 static void handle_ota_command(const char *payload)
@@ -145,8 +245,8 @@ static void handle_ota_command(const char *payload)
 
     char url[512] = {0};
     if (!json_extract_string(payload, "url", url, sizeof(url))) {
-        ESP_LOGW(TAG, "Received MQTT OTA payload without 'url' field");
-        mqtt_ota_publish_status("failed", "missing_url");
+        ESP_LOGW(TAG, "Received MQTT OTA payload without valid 'url' string");
+        mqtt_ota_publish_status("failed", "missing_or_invalid_url");
         return;
     }
 
@@ -159,7 +259,7 @@ static void handle_ota_command(const char *payload)
 
     esp_err_t err = ota_manager_start_update(url, version, force);
     if (err == ESP_ERR_INVALID_STATE) {
-        mqtt_ota_publish_status("busy", "ota_already_in_progress");
+        mqtt_ota_publish_status("busy", "ota_busy_or_locked");
     } else if (err != ESP_OK) {
         mqtt_ota_publish_status("failed", esp_err_to_name(err));
     }
@@ -173,16 +273,21 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
     esp_mqtt_event_handle_t event = (esp_mqtt_event_handle_t)event_data;
 
     switch ((esp_mqtt_event_id_t)event_id) {
-    case MQTT_EVENT_CONNECTED:
+    case MQTT_EVENT_CONNECTED: {
         ESP_LOGI(TAG, "Connected to MQTT broker as %s", s_client_id);
         xEventGroupSetBits(s_mqtt_event_group, MQTT_CONNECTED_BIT);
 
-        esp_mqtt_client_subscribe(s_client, s_cmd_device_topic, 1);
-        esp_mqtt_client_subscribe(s_client, s_cmd_group_topic, 1);
-        ESP_LOGI(TAG, "Subscribed to '%s' and '%s'", s_cmd_device_topic, s_cmd_group_topic);
+        int sub1 = esp_mqtt_client_subscribe(s_client, s_cmd_device_topic, 1);
+        int sub2 = esp_mqtt_client_subscribe(s_client, s_cmd_group_topic, 1);
+        if (sub1 < 0 || sub2 < 0) {
+            ESP_LOGE(TAG, "Failed to subscribe to OTA topics (%d, %d)", sub1, sub2);
+        } else {
+            ESP_LOGI(TAG, "Subscribed to '%s' and '%s'", s_cmd_device_topic, s_cmd_group_topic);
+        }
 
         mqtt_ota_publish_status("online", "ready");
         break;
+    }
 
     case MQTT_EVENT_DISCONNECTED:
         ESP_LOGW(TAG, "Disconnected from MQTT broker");
@@ -190,6 +295,10 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
         break;
 
     case MQTT_EVENT_DATA:
+        if (event->retain) {
+            ESP_LOGW(TAG, "Ignoring retained MQTT command to prevent replay loops");
+            break;
+        }
         if (event->current_data_offset == 0 && event->total_data_len == event->data_len &&
             event->data_len > 0 && event->data_len < MQTT_PAYLOAD_MAX_LEN) {
             char topic[MQTT_TOPIC_MAX_LEN];
@@ -211,8 +320,14 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
         break;
 
     case MQTT_EVENT_ERROR:
-        ESP_LOGE(TAG, "MQTT_EVENT_ERROR (type=%d)",
-                 event->error_handle != NULL ? event->error_handle->error_type : -1);
+        if (event->error_handle != NULL) {
+            ESP_LOGE(TAG, "MQTT_EVENT_ERROR (type=%d, tls_err=0x%x, sock_errno=%d)",
+                     event->error_handle->error_type,
+                     (unsigned int)event->error_handle->esp_tls_last_esp_err,
+                     event->error_handle->esp_transport_sock_errno);
+        } else {
+            ESP_LOGE(TAG, "MQTT_EVENT_ERROR");
+        }
         break;
 
     default:
@@ -226,9 +341,11 @@ esp_err_t mqtt_ota_start(void)
         return ESP_OK;
     }
 
-    s_mqtt_event_group = xEventGroupCreate();
     if (s_mqtt_event_group == NULL) {
-        return ESP_ERR_NO_MEM;
+        s_mqtt_event_group = xEventGroupCreate();
+        if (s_mqtt_event_group == NULL) {
+            return ESP_ERR_NO_MEM;
+        }
     }
 
     const char *dev_id = device_identity_get_id();
@@ -257,6 +374,9 @@ esp_err_t mqtt_ota_start(void)
 
     if (strncmp(CONFIG_OTA_MQTT_BROKER_URI, "mqtts://", 8) == 0) {
         mqtt_cfg.broker.verification.crt_bundle_attach = esp_crt_bundle_attach;
+#ifdef CONFIG_OTA_HTTPS_SKIP_CERT_COMMON_NAME_CHECK
+        mqtt_cfg.broker.verification.skip_cert_common_name_check = true;
+#endif
     }
 
     if (strlen(CONFIG_OTA_MQTT_USERNAME) > 0) {
@@ -277,6 +397,19 @@ esp_err_t mqtt_ota_start(void)
 
     ESP_LOGI(TAG, "MQTT client started -> Broker: %s", CONFIG_OTA_MQTT_BROKER_URI);
     return ESP_OK;
+}
+
+bool mqtt_ota_is_started(void)
+{
+    return s_client != NULL;
+}
+
+bool mqtt_ota_is_connected(void)
+{
+    if (s_mqtt_event_group == NULL) {
+        return false;
+    }
+    return (xEventGroupGetBits(s_mqtt_event_group) & MQTT_CONNECTED_BIT) != 0;
 }
 
 bool mqtt_ota_wait_connected(uint32_t timeout_ms)

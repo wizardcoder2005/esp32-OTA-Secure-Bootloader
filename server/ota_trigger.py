@@ -36,7 +36,10 @@ def cmd_monitor(args: argparse.Namespace) -> None:
 
     client.on_connect = on_connect
     client.on_message = on_message
-    client.connect(args.broker, args.port, keepalive=60)
+    try:
+        client.connect(args.broker, args.port, keepalive=60)
+    except OSError as exc:
+        raise SystemExit(f"Failed to connect to MQTT broker {args.broker}:{args.port}: {exc}") from exc
     try:
         client.loop_forever()
     except KeyboardInterrupt:
@@ -46,6 +49,8 @@ def cmd_monitor(args: argparse.Namespace) -> None:
 def cmd_trigger(args: argparse.Namespace) -> None:
     if not args.device and not args.group:
         raise SystemExit("Specify --device <MAC_ID> or --group <GROUP_NAME>.")
+    if not (args.url.startswith("https://") or args.url.startswith("http://")):
+        raise SystemExit("--url must start with https:// or http://")
 
     if args.device:
         topic = f"ota/device/{args.device.strip().upper()}/cmd"
@@ -62,31 +67,38 @@ def cmd_trigger(args: argparse.Namespace) -> None:
         payload["target"] = args.target.strip().upper()
 
     client = build_mqtt_client(args)
-    client.connect(args.broker, args.port, keepalive=30)
-    client.loop_start()
-
-    encoded = json.dumps(payload)
-    info = client.publish(topic, encoded, qos=1, retain=False)
-    info.wait_for_publish(timeout=10)
-    print(f"[TRIGGER] Published to '{topic}': {encoded}")
-
     if args.wait_status:
-        status_topic = (
-            f"ota/device/{args.device.strip().upper()}/status"
-            if args.device
-            else "ota/device/+/status"
-        )
-        print(f"[TRIGGER] Watching '{status_topic}' for {args.wait_status}s...")
-        client.subscribe(status_topic, qos=1)
-
         def on_message(cli, userdata, msg):
             print(f"[{time.strftime('%H:%M:%S')}] {msg.topic} -> {msg.payload.decode(errors='replace')}")
 
         client.on_message = on_message
-        time.sleep(args.wait_status)
 
-    client.loop_stop()
-    client.disconnect()
+    try:
+        client.connect(args.broker, args.port, keepalive=30)
+    except OSError as exc:
+        raise SystemExit(f"Failed to connect to MQTT broker {args.broker}:{args.port}: {exc}") from exc
+
+    client.loop_start()
+    try:
+        if args.wait_status:
+            status_topic = (
+                f"ota/device/{args.device.strip().upper()}/status"
+                if args.device
+                else "ota/device/+/status"
+            )
+            client.subscribe(status_topic, qos=1)
+            print(f"[TRIGGER] Watching '{status_topic}' for {args.wait_status}s...")
+
+        encoded = json.dumps(payload)
+        info = client.publish(topic, encoded, qos=1, retain=False)
+        info.wait_for_publish(timeout=10)
+        print(f"[TRIGGER] Published to '{topic}': {encoded}")
+
+        if args.wait_status:
+            time.sleep(args.wait_status)
+    finally:
+        client.loop_stop()
+        client.disconnect()
 
 
 def parse_args() -> argparse.Namespace:

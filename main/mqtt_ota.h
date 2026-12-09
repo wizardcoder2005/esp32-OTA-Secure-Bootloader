@@ -11,12 +11,21 @@ extern "C" {
 
 /**
  * @brief Initializes and starts the MQTT client for device-targeted OTA commands
- *        and status reporting. Must be called after device_identity_init() and
- *        network initialization.
+ *        and status reporting. Idempotent; safe to call once network is up.
  *
  * @return ESP_OK on success, or an ESP-IDF error code.
  */
 esp_err_t mqtt_ota_start(void);
+
+/**
+ * @brief Returns true if mqtt_ota_start() has already initialized the client.
+ */
+bool mqtt_ota_is_started(void);
+
+/**
+ * @brief Returns true if the MQTT client is currently connected to the broker.
+ */
+bool mqtt_ota_is_connected(void);
 
 /**
  * @brief Waits until the MQTT client connects to the broker (or times out).

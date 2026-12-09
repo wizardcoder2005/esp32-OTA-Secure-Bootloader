@@ -57,7 +57,14 @@ class OTARequestHandler(http.server.SimpleHTTPRequestHandler):
             f"({self._device_summary()}) -> {self.path}",
             flush=True,
         )
-        super().do_GET()
+        try:
+            super().do_GET()
+        except (ConnectionResetError, BrokenPipeError):
+            print(
+                f"[OTA-SERVER] CLIENT ABORTED {self.address_string()} "
+                f"({self._device_summary()}) -> {self.path}",
+                flush=True,
+            )
 
     def log_message(self, format: str, *args) -> None:
         sys.stdout.write(f"[OTA-SERVER] {self.address_string()} - {format % args}\n")

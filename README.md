@@ -1,174 +1,156 @@
-# ESP32 Secure OTA Pipeline
+# ESP32 Targeted OTA & Safety Rollback Pipeline
 
 **Author:** Souvick Maity
 
-[![ESP-IDF](https://img.shields.io/badge/Framework-ESP--IDF%20v6.0-E7352C?logo=espressif&logoColor=white)](https://docs.espressif.com/projects/esp-idf/en/latest/esp32/)
-[![RTOS](https://img.shields.io/badge/RTOS-FreeRTOS-00599C?logo=c&logoColor=white)](https://www.freertos.org/)
-[![Emulation](https://img.shields.io/badge/Emulation-QEMU%20%7C%20Renode-4CAF50)](#6-compilation--software-emulation-no-hardware-required)
-[![Server](https://img.shields.io/badge/Artifact%20Host-Python%203-3776AB?logo=python&logoColor=white)](https://www.python.org/)
-[![Flash](https://img.shields.io/badge/Flash%20Layout-4MB%20Dual--Bank-orange)](#3-dual-bank-memory-architecture)
+This project is an **ESP-IDF / FreeRTOS Over-The-Air (OTA) firmware update system** for the ESP32, built for reliable field updates without risking bricked devices. Instead of polling a hardcoded URL on boot, each ESP32 identifies itself from its hardware MAC address, connects over Wi-Fi to an MQTT broker, waits for targeted per-device or group OTA commands, streams the firmware over HTTPS/HTTP into a passive A/B flash slot, and verifies connectivity after rebooting—rolling back automatically if something goes wrong.
+
+It also includes a hardware **emergency breakdown interrupt (ISR)** that can immediately abort an ongoing OTA, lock updates, drive a fault pin, and revert the device to its golden `factory` partition.
 
 ---
 
-## 1. Executive Summary
-
-Industrial IoT edge nodes deployed across distributed facilities require reliable, zero-touch firmware delivery to patch security vulnerabilities, refine telemetry algorithms, and prevent field bricking. This project implements a modular, fault-tolerant **Over-The-Air (OTA) Firmware Update Pipeline** for the **ESP32** using the **ESP-IDF** framework and **FreeRTOS**, paired with a local Python HTTP artifact repository designed for end-to-end verification in **QEMU** or **Renode** without physical hardware.
-
----
-
-## 2. Tech Stack & Core APIs
-
-| Component | Technology / API | Responsibility |
-| :--- | :--- | :--- |
-| **Firmware Framework** | ESP-IDF (C) | Second-stage bootloader, flash partition management, and networking stack |
-| **Task Scheduling** | FreeRTOS | Asynchronous execution of the OTA download task (`advanced_ota_task`) |
-| **OTA Engine** | `esp_https_ota` | Streaming image download, flash sector erasing/writing, and partition validation |
-| **HTTP Transport** | `esp_http_client` | Underlying HTTP/HTTPS request handling, timeouts, and keep-alive management |
-| **Persistent Storage** | `nvs_flash` | Non-Volatile Storage initialization and recovery (`ESP_ERR_NVS_NO_FREE_PAGES`) |
-| **Repository Server** | Python `http.server` / `socketserver` | Local HTTP binary host serving compiled firmware images on port `8070` |
-
----
-
-## 3. Dual-Bank Memory Architecture
-
-To eliminate single-point-of-failure bricking during power loss or dropped connections, the 4MB SPI flash is partitioned into a **dual-bank (A/B) OTA layout** governed by the `otadata` state partition:
+## How It Works (At a Glance)
 
 ```text
-+-------------------------------------------------------------------+
-|                     ESP32 Second-Stage Bootloader                 |
-|     Reads `otadata` (0xd000) -> Selects Active Boot Partition     |
-+-------------------------------------------------------------------+
-         |                                         |
-         v                                         v
-+-------------------+                     +-------------------+
-|  Active: ota_0    |  --- OTA Stream --> |  Target: ota_1    |
-|  (0x110000, 1MB)  |    esp_https_ota    |  (0x210000, 1MB)  |
-+-------------------+                     +-------------------+
+  [ota_trigger.py] ──MQTT cmd (device or group)──▶ [MQTT Broker]
+         ▲                                                │
+         │ MQTT status + LWT                              ▼
+  [Operator / Logs] ◀──────────────────────────── [ESP32 Node]
+                                                          │
+  [host_server.py] ◀──HTTP/HTTPS GET + X-Device-*─────────┘
 ```
 
-1. **Non-Destructive Writes:** While the running firmware executes from the active bank (e.g., `factory` or `ota_0`), incoming firmware bytes are streamed into the passive bank (`ota_1`).
-2. **Atomic Boot Switch:** Once `esp_https_ota()` validates the downloaded image header and checksum, it updates `otadata` to point to the newly staged partition and invokes `esp_restart()`.
-3. **Automatic Rollback:** If the updated image fails to boot or crashes before self-test confirmation (`CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE`), the bootloader reverts `otadata` to the previously known-good slot.
-
-### 4MB Flash Partition Table (`partitions.csv`)
-
-| Partition | Type | SubType | Offset | Size | Purpose |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| `nvs` | `data` | `nvs` | `0x9000` | `16 KB` (`0x4000`) | Key-value non-volatile storage |
-| `otadata` | `data` | `ota` | `0xd000` | `8 KB` (`0x2000`) | Active OTA slot & rollback metadata |
-| `phy_init` | `data` | `phy` | `0xf000` | `4 KB` (`0x1000`) | RF PHY calibration data |
-| `factory` | `app` | `factory` | `0x10000` | `1 MB` | Baseline golden factory application |
-| `ota_0` | `app` | `ota_0` | `0x110000` | `1 MB` | Primary OTA application slot (Bank A) |
-| `ota_1` | `app` | `ota_1` | `0x210000` | `1 MB` | Secondary OTA application slot (Bank B) |
+1. **Boot & Identity:** On startup, the ESP32 initializes NVS, derives a 12-character hex `device_id` from its eFuse STA MAC (e.g., `246F28ABCDEF`), reads the running app version and active partition (`factory`, `ota_0`, or `ota_1`), and arms the emergency GPIO interrupt.
+2. **Wi-Fi & MQTT Check-in:** The device connects to Wi-Fi, connects to the MQTT broker as `esp32-<device_id>`, registers a retained Last Will (`offline`), subscribes to `ota/device/<id>/cmd` and `ota/group/<group>/cmd`, and publishes `online`.
+3. **Self-Check & Rollback Protection:** If the ESP32 just booted into a newly flashed OTA slot (`ESP_OTA_IMG_PENDING_VERIFY`), it confirms the image only after Wi-Fi + MQTT connect cleanly with no emergency latch. If it fails to reach the broker across 3 boots (`OTA_VERIFY_MAX_BOOTS`), or hits an emergency trigger, it rolls back to the previous working slot.
+4. **Targeted Download & Flash:** When an OTA command arrives (`url`, optional `version`, `force`, `target`), the ESP32 fetches the binary with `X-Device-Id`, `X-Device-MAC`, `X-Device-Group`, `X-Current-Version`, and `X-Running-Partition` headers, verifies the incoming `project_name` (`"OTA"`) and version before flashing, streams chunks into the inactive A/B partition, updates `otadata`, and reboots.
+5. **Emergency Breakdown Recovery:** Pulling the configured emergency pin low (default `GPIO 0`, debounced) latches a safe state, aborts any running download, locks further OTAs until reboot, and optionally switches the boot partition back to `factory`.
 
 ---
 
-## 4. Repository Structure
+## Flash Partition Layout (`partitions.csv`)
+
+The 4 MB SPI flash is split into a dual-bank A/B layout with a permanent `factory` fallback:
+
+| Partition | Type | Offset | Size | Purpose |
+| :--- | :--- | :--- | :--- | :--- |
+| `nvs` | `data` (`nvs`) | `0x9000` | `16 KB` | Wi-Fi calibration/config & `ota_verify/boot_cnt` counter |
+| `otadata` | `data` (`ota`) | `0xd000` | `8 KB` | Active boot slot & bootloader rollback state |
+| `phy_init` | `data` (`phy`) | `0xf000` | `4 KB` | RF PHY initialization data |
+| `factory` | `app` (`factory`) | `0x10000` | `1 MB` | Golden factory firmware (initial flash + emergency revert target) |
+| `ota_0` | `app` (`ota_0`) | `0x110000` | `1 MB` | OTA Slot A |
+| `ota_1` | `app` (`ota_1`) | `0x210000` | `1 MB` | OTA Slot B |
+
+[sdkconfig.defaults](sdkconfig.defaults) enables `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y` and the default mbedTLS certificate bundle so HTTPS and MQTTS work out of the box.
+
+---
+
+## Project Layout
 
 ```text
 .
-├── CMakeLists.txt           # Top-level ESP-IDF project configuration
-├── partitions.csv           # Custom 4MB dual-bank OTA partition table
+├── CMakeLists.txt           # Top-level ESP-IDF project ("OTA")
+├── partitions.csv           # Custom 4 MB factory + dual-bank A/B partition table
+├── sdkconfig.defaults       # Flash size, custom partitions, rollback & TLS defaults
+├── esp32_ota.resc           # Renode emulation script (loads build/OTA.elf)
 ├── main/
-│   ├── CMakeLists.txt       # Component registration & networking dependencies
-│   ├── main.c               # NVS initialization, boot banner, and task launch
-│   ├── ota_manager.c        # FreeRTOS OTA task & esp_https_ota integration
-│   └── ota_manager.h        # Public OTA manager interface
+│   ├── CMakeLists.txt       # Component registration and IDF dependencies
+│   ├── idf_component.yml    # Managed component dependency (espressif/mqtt)
+│   ├── Kconfig.projbuild    # Menuconfig options ("OTA Identification & Fleet Config")
+│   ├── main.c               # NVS boot, Wi-Fi STA, pending-image check, monitor task
+│   ├── device_identity.c/h  # eFuse MAC device ID, app version & running slot helpers
+│   ├── mqtt_ota.c/h         # MQTT client, LWT, command parser & status reporting
+│   ├── ota_manager.c/h      # FreeRTOS OTA task, HTTP headers, image validation & flash
+│   └── emergency_isr.c/h    # Debounced GPIO ISR, OTA abort & factory revert recovery
 └── server/
-    └── host_server.py       # Local Python HTTP server serving ../build on port 8070
+    ├── host_server.py       # Python HTTP/HTTPS binary host with device allowlisting
+    └── ota_trigger.py       # MQTT CLI to monitor fleet status & trigger targeted OTAs
 ```
 
 ---
 
-## 5. Key Engineering Practices
+## Getting Started
 
-- **Decoupled OTA Subsystem:** Networking and flash-update logic is isolated inside `main/ota_manager.c` and exposed via `start_ota_update_task()` in `main/ota_manager.h`, keeping `main/main.c` focused on system initialization.
-- **Resilient NVS Bootstrapping:** `app_main()` handles `ESP_ERR_NVS_NO_FREE_PAGES` and `ESP_ERR_NVS_NEW_VERSION_FOUND` by erasing and re-initializing NVS automatically.
-- **Emulator-Ready Networking:** `advanced_ota_task` targets `http://10.0.2.2:8070/ota_update.bin`, matching QEMU's SLIRP user-mode gateway IP to reach the host machine's Python server directly.
+### 1. Configure the Firmware
 
----
-
-## 6. Compilation & Software Emulation (No Hardware Required)
-
-### Step 1: Configure Target & Partition Settings
-
-Activate your ESP-IDF environment, then launch `menuconfig`:
+Open an ESP-IDF terminal in the project root and set up your target and settings:
 
 ```bash
 idf.py set-target esp32
 idf.py menuconfig
 ```
 
-Configure the following options:
-- **Partition Table:** `Partition Table` -> `Partition Table` -> **`Custom partition table CSV`** (`partitions.csv`).
-- **Flash Size:** `Serial flasher config` -> `Flash size` -> **`4 MB`**.
-- **Allow Plain HTTP (Local Emulation Only):** `Component config` -> `ESP HTTPS OTA` -> Enable **`Allow HTTP for OTA`** (`CONFIG_ESP_HTTPS_OTA_ALLOW_HTTP`).
-- **Rollback Support (Recommended):** `Bootloader config` -> Enable **`Enable app rollback support`**.
+Under **`OTA Identification & Fleet Config`** ([main/Kconfig.projbuild](main/Kconfig.projbuild)), set:
+- **Wi-Fi SSID & Password** (`CONFIG_OTA_WIFI_SSID`, `CONFIG_OTA_WIFI_PASSWORD`)
+- **Device Group** (`CONFIG_OTA_DEVICE_GROUP`, e.g., `default` or `floor-2`)
+- **MQTT Broker URI** (`CONFIG_OTA_MQTT_BROKER_URI`, e.g., `mqtt://192.168.1.50:1883` or `mqtts://...`) and optional username/password
+- **Emergency GPIO settings** (`CONFIG_OTA_EMERGENCY_GPIO`, debounce ms, optional safe-state output pin, and factory-revert toggle)
 
-### Step 2: Build Base & OTA Firmware Images
+> **Local LAN testing over plain HTTP:** If you aren't using TLS on `host_server.py`, make sure **`Allow HTTP for OTA`** (`CONFIG_ESP_HTTPS_OTA_ALLOW_HTTP`) is enabled under `Component config -> ESP HTTPS OTA`.
 
-Compile the project:
+### 2. Build & Provision a Fresh ESP32 (First-Time Flash)
 
 ```bash
 idf.py build
+idf.py -p COMx flash monitor   # replace COMx with your serial port (e.g., /dev/ttyUSB0 on Linux)
 ```
 
-To prepare an OTA payload (`ota_update.bin`) for the Python server to host, copy or rename the compiled application binary inside `build/`:
+You only need to flash over USB once per board (`bootloader.bin`, `partition-table.bin`, `ota_data_initial.bin`, and `OTA.bin` in `factory`). Every node runs the exact same build and automatically picks up its own unique `device_id` from eFuse.
+
+---
+
+## Running an Over-The-Air Update
+
+Make sure an MQTT broker (such as Mosquitto) is running and reachable from both your PC and the ESP32.
+
+### Step 1: Start the Firmware Server
+
+Serve compiled `.bin` files from `build/` on port `8070`:
 
 ```bash
-# Linux / macOS
-cp build/"OTA udates.bin" build/ota_update.bin
+# Plain HTTP (local LAN dev)
+python server/host_server.py --dir build --port 8070
 
-# Windows PowerShell
-Copy-Item "build\OTA udates.bin" "build\ota_update.bin"
+# HTTPS + device allowlist (recommended outside local testing)
+python server/host_server.py --dir build --port 8070 --cert server.pem --key key.pem --allow-file allowed.json
 ```
 
-### Step 3: Start the Local Firmware Repository Server
+`allowed.json` can be a simple JSON array of uppercase 12-char device IDs (e.g., `["246F28ABCDEF"]`) or `{"allowed_devices": ["246F28ABCDEF"]}`. Any unlisted device receives `403 Forbidden`.
 
-In a dedicated terminal, launch the Python HTTP server on port `8070`:
+### Step 2: Monitor Devices & Trigger an Update
+
+Install the Python MQTT dependency once:
 
 ```bash
-python server/host_server.py
+pip install paho-mqtt
 ```
 
-### Step 4: Run in QEMU or Renode
+Watch devices come online and check their `device_id`:
 
-#### Option A: Espressif QEMU (`idf.py qemu`)
+```bash
+python server/ota_trigger.py --broker 192.168.1.50 monitor
+```
 
-1. Merge the bootloader, partition table, and base firmware into a single 4MB flash image:
+Build a newer firmware (`build/OTA.bin`, or copy it to `build/ota_update.bin`), then trigger an update for a single device or an entire group:
 
-   ```bash
-   esptool.py --chip esp32 merge_bin -o build/flash_image.bin --flash_mode dio --flash_size 4MB \
-       --fill-flash-size 4MB \
-       0x1000 build/bootloader/bootloader.bin \
-       0x8000 build/partition_table/partition-table.bin \
-       0x10000 "build/OTA udates.bin"
-   ```
+```bash
+# Target one specific ESP32
+python server/ota_trigger.py --broker 192.168.1.50 trigger \
+    --device 246F28ABCDEF \
+    --url http://192.168.1.50:8070/OTA.bin \
+    --wait-status 30
 
-2. Boot the image in Espressif's QEMU with user-mode networking (mapping host access to `10.0.2.2`):
+# Target all devices in a group (optionally filtering one device with --target or matching --version)
+python server/ota_trigger.py --broker 192.168.1.50 trigger \
+    --group default \
+    --url http://192.168.1.50:8070/ota_update.bin \
+    --wait-status 30
+```
 
-   ```bash
-   qemu-system-xtensa -nographic -machine esp32 \
-       -drive file=build/flash_image.bin,if=mtd,format=raw \
-       -nic user,model=open_eth
-   ```
+Add `--force` if you want to re-flash even when the firmware version string matches what is already running.
 
-   Or using the integrated ESP-IDF QEMU runner (when `esp-qemu` is installed):
+---
 
-   ```bash
-   idf.py qemu monitor
-   ```
+## Emulation (Optional, No Hardware Required)
 
-#### Option B: Renode
-
-1. Load the ESP32 platform description (`platforms/cpus/esp32.repl`) in Renode's monitor (`renode`):
-
-   ```text
-   mach create "esp32-ota"
-   machine LoadPlatformDescription @platforms/cpus/esp32.repl
-   sysbus LoadELF @build/OTA udates.elf
-   showAnalyzer uart0
-   start
-   ```
-
-2. Observe `uart0` output: after printing `Running Base Firmware Version 1.0.0` and completing the 10-second initialization delay, `advanced_ota_task` initiates the OTA request to `http://10.0.2.2:8070/ota_update.bin`.
+- **Renode:** After running `idf.py build`, load [esp32_ota.resc](esp32_ota.resc) in Renode (`include @esp32_ota.resc`) to boot `build/OTA.elf` and watch `uart0`.
+- **QEMU:** You can merge the bootloader, partition table, `ota_data_initial.bin`, and `OTA.bin` into a 4 MB image (`build/qemu_flash.bin` / `esptool.py merge_bin`) and boot it with Espressif's `qemu-system-xtensa` or `idf.py qemu monitor`.

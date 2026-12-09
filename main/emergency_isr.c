@@ -20,6 +20,10 @@ static const char *TAG = "EMERGENCY_ISR";
 static TaskHandle_t s_emergency_task_handle = NULL;
 static volatile bool s_emergency_triggered = false;
 
+#if (CONFIG_OTA_EMERGENCY_GPIO >= 0) && (CONFIG_OTA_EMERGENCY_OUTPUT_GPIO == CONFIG_OTA_EMERGENCY_GPIO)
+#error "CONFIG_OTA_EMERGENCY_OUTPUT_GPIO cannot be the same pin as CONFIG_OTA_EMERGENCY_GPIO"
+#endif
+
 #if CONFIG_OTA_EMERGENCY_GPIO >= 0
 
 static void IRAM_ATTR emergency_gpio_isr_handler(void *arg)
@@ -46,7 +50,7 @@ static void emergency_recovery_task(void *pvParameter)
             continue;
         }
 
-        s_emergency_triggered = true;
+        __atomic_store_n(&s_emergency_triggered, true, __ATOMIC_RELEASE);
         gpio_intr_disable((gpio_num_t)CONFIG_OTA_EMERGENCY_GPIO);
 
 #if CONFIG_OTA_EMERGENCY_OUTPUT_GPIO >= 0
@@ -56,10 +60,9 @@ static void emergency_recovery_task(void *pvParameter)
         ESP_LOGE(TAG, "EMERGENCY BREAKDOWN DETECTED on GPIO %d! Entering safe state.",
                  CONFIG_OTA_EMERGENCY_GPIO);
 
-        bool was_updating = ota_manager_is_in_progress();
         ota_manager_request_abort(true);
-        if (was_updating) {
-            vTaskDelay(pdMS_TO_TICKS(250));
+        if (!ota_manager_wait_idle(3000)) {
+            ESP_LOGW(TAG, "OTA task did not stop within 3s; proceeding with emergency recovery");
         }
 
         const esp_partition_t *running = esp_ota_get_running_partition();
@@ -99,6 +102,10 @@ esp_err_t emergency_isr_init(void)
     ESP_LOGI(TAG, "Emergency breakdown GPIO ISR disabled (CONFIG_OTA_EMERGENCY_GPIO=-1)");
     return ESP_OK;
 #else
+#if CONFIG_OTA_EMERGENCY_GPIO == 0
+    ESP_LOGW(TAG, "Emergency ISR armed on GPIO 0 (boot strapping pin: use momentary trigger only)");
+#endif
+
 #if CONFIG_OTA_EMERGENCY_OUTPUT_GPIO >= 0
     gpio_config_t out_cfg = {
         .pin_bit_mask = (1ULL << CONFIG_OTA_EMERGENCY_OUTPUT_GPIO),
@@ -151,5 +158,5 @@ esp_err_t emergency_isr_init(void)
 
 bool emergency_isr_is_triggered(void)
 {
-    return s_emergency_triggered;
+    return __atomic_load_n(&s_emergency_triggered, __ATOMIC_ACQUIRE);
 }
