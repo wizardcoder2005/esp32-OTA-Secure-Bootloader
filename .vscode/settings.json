@@ -33,6 +33,14 @@
     "--query-driver=**",
     "--compile-commands-dir=d:\\Firmware Projects\\OTA udates\\build"
   ],
+  "files.watcherExclude": {
+    "**/build/**": true,
+    "**/managed_components/**": true
+  },
+  "search.exclude": {
+    "**/build/**": true,
+    "**/managed_components/**": true
+  },
   "gitlens.codeLens.enabled": false,
   "gitlens.currentLine.enabled": false
 }
