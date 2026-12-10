@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "author": "Souvick Maity",
+  "editor": "wokwi",
+  "parts": [
+    {
+      "type": "board-esp32-devkit-c-v4",
+      "id": "esp",
+      "top": 0,
+      "left": 0,
+      "attrs": {}
+    },
+    {
+      "type": "wokwi-pushbutton",
+      "id": "btn_estop",
+      "top": 120,
+      "left": -120,
+      "attrs": { "color": "red" }
+    }
+  ],
+  "connections": [
+    [ "esp:TX", "$serialMonitor:RX", "", [] ],
+    [ "esp:RX", "$serialMonitor:TX", "", [] ],
+    [ "esp:0", "btn_estop:1.l", "red", [ "h0" ] ],
+    [ "esp:GND.1", "btn_estop:2.l", "black", [ "h0" ] ]
+  ],
+  "dependencies": {}
+}

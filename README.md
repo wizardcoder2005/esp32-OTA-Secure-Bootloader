@@ -26,7 +26,7 @@ To protect deployed hardware against bad updates or field faults, the firmware p
 
 - 🚨 **Hardware Emergency Breakdown ISR**: A debounced falling-edge GPIO interrupt (`GPIO 0` by default) immediately aborts any in-flight OTA download, locks future updates, drives an optional fault output pin, and reverts `otadata` to `factory`.
 
-- 🖥️ **Emulator & Local Dev Ready**: Includes a multi-threaded Python HTTP/HTTPS firmware server, an MQTT monitor/trigger CLI, and a Renode script (`esp32_ota.resc`) for hardware-free testing.
+- 🖥️ **Wokwi & Local Dev Ready**: Includes a multi-threaded Python HTTP/HTTPS firmware server, an MQTT monitor/trigger CLI, and Wokwi simulation configs (`wokwi.toml`, `diagram.json`) for hardware-free testing.
 
 ---
 
@@ -112,7 +112,8 @@ graph TD
 ├── partitions.csv           # Custom 4MB factory + dual-bank A/B partition table
 ├── sdkconfig.defaults       # Flash size, custom partitions, rollback & mbedTLS defaults
 ├── dependencies.lock        # Locked component versions (IDF 6.0.2, espressif/mqtt 1.1.0)
-├── esp32_ota.resc           # Renode emulation script (loads build/OTA.elf)
+├── wokwi.toml               # Wokwi simulator config (loads build/flasher_args.json & OTA.elf)
+├── diagram.json             # Wokwi ESP32 DevKitC v4 + GPIO 0 emergency button circuit
 ├── main/
 │   ├── CMakeLists.txt       # Component registration & ESP-IDF dependencies
 │   ├── idf_component.yml    # Managed component dependency (espressif/mqtt)
@@ -193,9 +194,9 @@ python server/ota_trigger.py --broker 192.168.1.50 trigger \
     --wait-status 30
 ```
 
-### 4. Emulation (Optional, No Hardware Required)
-- **Renode:** After `idf.py build`, run `include @esp32_ota.resc` in Renode to load `build/OTA.elf` and open the `uart0` analyzer.
-- **QEMU:** Merge the 4 flash binaries into a 4 MB image (`esptool.py merge_bin` / `build/qemu_flash.bin`) and boot via `qemu-system-xtensa` or `idf.py qemu monitor`.
+### 4. Wokwi Simulation (Optional, No Hardware Required)
+- Set Wi-Fi SSID to `Wokwi-GUEST` (empty password) and MQTT broker URI to `mqtt://host.wokwi.internal:1883` (with Wokwi Private Gateway `wokwigw`) or a public broker in `idf.py menuconfig`, then run `idf.py build`.
+- Open `diagram.json` in VS Code (`F1` → `Wokwi: Start Simulator`); hold the red E-STOP button (`GPIO 0`) to test emergency abort and `factory` revert.
 
 ---
 
